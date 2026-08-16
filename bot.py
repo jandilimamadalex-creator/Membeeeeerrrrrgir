@@ -84,6 +84,7 @@ class Config:
     admin_ids: set[int]
     sql_echo: bool
     referral_bonus: int
+    ads_channel_id: Optional[Union[int, str]]
 
 
 def load_config() -> Config:
@@ -106,12 +107,21 @@ def load_config() -> Config:
     except ValueError as exc:
         raise RuntimeError("مقدار REFERRAL_BONUS باید یک عدد صحیح باشد.") from exc
 
+    ads_channel_raw = os.getenv("ADS_CHANNEL_ID", "").strip()
+    ads_channel_id: Optional[Union[int, str]] = None
+    if ads_channel_raw:
+        if ads_channel_raw.lstrip("-").isdigit():
+            ads_channel_id = int(ads_channel_raw)
+        else:
+            ads_channel_id = ads_channel_raw  # مثل @mychannel
+
     return Config(
         bot_token=bot_token,
         database_url=database_url,
         admin_ids=admin_ids,
         sql_echo=sql_echo,
         referral_bonus=referral_bonus,
+        ads_channel_id=ads_channel_id,
     )
 
 
@@ -834,8 +844,19 @@ def _parse_referrer_id(command: CommandObject) -> Optional[int]:
     args = command.args.strip()
     if args.startswith("ref_"):
         args = args[4:]
-    if args.isdigit():
-        return int(args)
+        if args.isdigit():
+            return int(args)
+    return None
+
+
+def _parse_earn_channel_id(command: CommandObject) -> Optional[int]:
+    if not command.args:
+        return None
+    args = command.args.strip()
+    if args.startswith("earn_"):
+        args = args[5:]
+        if args.isdigit():
+            return int(args)
     return None
 
 
@@ -866,6 +887,14 @@ async def cmd_start(message: Message, command: CommandObject, session: AsyncSess
         WELCOME_TEXT.format(name=message.from_user.full_name),
         reply_markup=main_menu_keyboard(is_admin=is_admin),
     )
+
+    # اگر کاربر از روی لینک تبلیغاتی یک کانال خاص (پست‌شده در کانال ادمین) وارد شده،
+    # مستقیم همان کانال را برایش نمایش می‌دهیم تا بلافاصله بتواند عضو شود و سکه بگیرد.
+    earn_channel_id = _parse_earn_channel_id(command)
+    if earn_channel_id is not None:
+        channel = await get_channel(session, earn_channel_id)
+        if channel is not None and channel.is_active:
+            await message.answer(_channel_text(channel), reply_markup=earn_channel_keyboard(channel))
 
 
 # =====================================================================
@@ -1177,6 +1206,43 @@ async def register_receive_reward(message: Message, state: FSMContext) -> None:
     )
 
 
+async def _announce_channel_in_ads_channel(bot: Bot, channel: "Channel") -> None:
+    """
+    اگر ADS_CHANNEL_ID تنظیم شده باشد، برای هر کانال تازه‌ثبت‌شده یک پست تبلیغاتی
+    در کانال ادمین ارسال می‌کند. دکمه‌ی «دریافت سکه» کاربر را با یک لینک اختصاصی
+    مستقیم به چت خصوصی ربات و همان کمپین می‌فرستد.
+    """
+    if not config.ads_channel_id:
+        return
+
+    try:
+        bot_info = await bot.get_me()
+        deep_link = f"https://t.me/{bot_info.username}?start=earn_{channel.id}"
+
+        builder = InlineKeyboardBuilder()
+        link = _channel_link(channel)
+        if link:
+            builder.button(text="➕ عضویت در کانال", url=link)
+        builder.button(text="💰 دریافت سکه", url=deep_link)
+        builder.adjust(1)
+
+        ad_text = (
+            "📢 <b>کانال جدید برای عضویت!</b>\n\n"
+            f"عنوان: <b>{channel.title}</b>\n"
+            f"🎁 پاداش عضویت: <b>{channel.reward_per_member}</b> سکه\n"
+            f"👥 ظرفیت: <b>{channel.required_members}</b> نفر\n\n"
+            "برای گرفتن سکه، اول عضو کانال بالا شو، بعد روی «دریافت سکه» بزن."
+        )
+
+        await bot.send_message(
+            chat_id=config.ads_channel_id,
+            text=ad_text,
+            reply_markup=builder.as_markup(),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ارسال پست تبلیغاتی به ADS_CHANNEL_ID ناموفق بود: %s", exc)
+
+
 @channel_register_router.message(ChannelRegisterStates.waiting_for_confirm, F.text == BTN.CONFIRM)
 async def register_confirm(message: Message, state: FSMContext, session: AsyncSession) -> None:
     data = await state.get_data()
@@ -1204,6 +1270,7 @@ async def register_confirm(message: Message, state: FSMContext, session: AsyncSe
         session,
         f"✅ کانال «{channel.title}» با موفقیت ثبت شد و در صف عضوگیری قرار گرفت!",
     )
+    await _announce_channel_in_ads_channel(message.bot, channel)
 
 
 @channel_register_router.message(ChannelRegisterStates.waiting_for_confirm)
