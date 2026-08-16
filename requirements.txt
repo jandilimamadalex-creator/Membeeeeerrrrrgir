@@ -1,0 +1,8 @@
+aiogram==3.15.0
+SQLAlchemy==2.0.36
+aiosqlite==0.20.0
+python-dotenv==1.0.1
+
+# برای مهاجرت به PostgreSQL، این خط را از کامنت خارج کنید
+# و DATABASE_URL را در .env به postgresql+asyncpg://... تغییر دهید:
+# asyncpg==0.30.0
