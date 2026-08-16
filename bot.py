@@ -26,6 +26,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     CallbackQuery,
+    ChatMemberUpdated,
     InlineKeyboardMarkup,
     Message,
     MessageOriginChannel,
@@ -168,6 +169,7 @@ class TransactionType(str, enum.Enum):
     CHANNEL_ESCROW = "channel_escrow"
     CHANNEL_REFUND = "channel_refund"
     ADMIN_ADJUST = "admin_adjust"
+    LEAVE_PENALTY = "leave_penalty"
 
 
 class User(Base):
@@ -234,6 +236,7 @@ class Membership(Base):
 
     rewarded: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     reward_amount: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     joined_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.utcnow, nullable=False
     )
@@ -276,6 +279,10 @@ class BTN:
     ADMIN_PANEL = "🛠 پنل ادمین"
     CANCEL = "❌ انصراف"
     CONFIRM = "✅ تایید"
+
+
+# پاداش هر عضویت برای همه‌ی کانال‌ها ثابت است و دیگر توسط صاحب کانال قابل تنظیم نیست.
+FIXED_REWARD_PER_MEMBER = 2
 
 
 # =====================================================================
@@ -365,6 +372,19 @@ async def change_balance(
     return tx
 
 
+# قفل‌های موجودی: از رخدادهای همزمان (مثل دوبار پشت‌سرهم زدن دکمه‌ی تایید) روی
+# موجودی یک کاربر جلوگیری می‌کند تا هیچ عملیاتی نتواند با موجودی ناکافی انجام شود.
+_balance_locks: Dict[int, asyncio.Lock] = {}
+
+
+def _get_balance_lock(user_id: int) -> asyncio.Lock:
+    lock = _balance_locks.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _balance_locks[user_id] = lock
+    return lock
+
+
 # =====================================================================
 # سرویس‌ها: user_service.py
 # =====================================================================
@@ -421,43 +441,51 @@ async def create_channel(
     invite_link: Optional[str],
     title: str,
     required_members: int,
-    reward_per_member: int,
 ) -> Channel:
-    if required_members <= 0 or reward_per_member <= 0:
-        raise ChannelServiceError("تعداد عضو موردنیاز و پاداش هر عضویت باید عددی مثبت باشند.")
+    if required_members <= 0:
+        raise ChannelServiceError("تعداد عضو موردنیاز باید عددی مثبت باشد.")
 
     existing = await session.execute(select(Channel).where(Channel.chat_id == chat_id))
     if existing.scalar_one_or_none() is not None:
         raise ChannelServiceError("این کانال قبلاً ثبت شده است.")
 
+    reward_per_member = FIXED_REWARD_PER_MEMBER
     total_cost = required_members * reward_per_member
-    if owner.coins < total_cost:
-        raise InsufficientBalanceError(
-            f"موجودی شما کافی نیست. برای این کمپین به {total_cost} سکه نیاز است "
-            f"و شما {owner.coins} سکه دارید."
+
+    # قفل به‌ازای هر کاربر: اگر همین کاربر دوبار پشت‌سرهم (مثلاً با دوبار زدن دکمه‌ی
+    # تایید) درخواست ثبت کانال بفرستد، این دو درخواست دیگر همزمان اجرا نمی‌شوند و
+    # موجودی درست قبل از کسر شدن، دوباره و به‌صورت تازه از دیتابیس خوانده می‌شود.
+    # همین چیزی بود که باعث می‌شد گاهی کانال با وجود موجودی ناکافی ثبت شود.
+    async with _get_balance_lock(owner.id):
+        fresh_owner = await get_user(session, owner.id)
+        current_coins = fresh_owner.coins if fresh_owner is not None else 0
+        if fresh_owner is None or current_coins < total_cost:
+            raise InsufficientBalanceError(
+                f"موجودی شما کافی نیست. برای این کمپین به {total_cost} سکه نیاز است "
+                f"و شما {current_coins} سکه دارید."
+            )
+
+        channel = Channel(
+            owner_id=owner.id,
+            chat_id=chat_id,
+            username=username,
+            invite_link=invite_link,
+            title=title,
+            required_members=required_members,
+            reward_per_member=reward_per_member,
+            current_members=0,
+            is_active=True,
         )
+        session.add(channel)
+        await session.flush()
 
-    channel = Channel(
-        owner_id=owner.id,
-        chat_id=chat_id,
-        username=username,
-        invite_link=invite_link,
-        title=title,
-        required_members=required_members,
-        reward_per_member=reward_per_member,
-        current_members=0,
-        is_active=True,
-    )
-    session.add(channel)
-    await session.flush()
-
-    await change_balance(
-        session,
-        owner,
-        -total_cost,
-        TransactionType.CHANNEL_ESCROW,
-        description=f"واریز امانی برای کمپین کانال «{title}» (#{channel.id})",
-    )
+        await change_balance(
+            session,
+            fresh_owner,
+            -total_cost,
+            TransactionType.CHANNEL_ESCROW,
+            description=f"واریز امانی برای کمپین کانال «{title}» (#{channel.id})",
+        )
     return channel
 
 
@@ -557,6 +585,10 @@ class CampaignInactiveError(Exception):
     """کمپین این کانال دیگر فعال نیست."""
 
 
+class OwnChannelError(Exception):
+    """صاحب کانال نمی‌تواند برای عضویت در کانال خودش سکه بگیرد."""
+
+
 async def is_user_member_of_channel(bot: Bot, chat_id: int, user_id: int) -> bool:
     try:
         member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
@@ -578,6 +610,12 @@ async def get_membership(
 
 
 async def reward_membership(session: AsyncSession, user: User, channel: Channel) -> Membership:
+    # صاحب کانال نباید بابت عضویت در کانال خودش سکه بگیرد. این چک اینجا انجام می‌شود
+    # (نه فقط در لیست کانال‌های قابل عضویت) چون مسیر لینک تبلیغاتی می‌توانست این
+    # محدودیت را دور بزند.
+    if channel.owner_id == user.id:
+        raise OwnChannelError("شما نمی‌توانید برای عضویت در کانال خودتان سکه بگیرید.")
+
     existing = await get_membership(session, user.id, channel.id)
     if existing is not None and existing.rewarded:
         raise AlreadyRewardedError("شما قبلاً برای این کانال پاداش گرفته‌اید.")
@@ -585,30 +623,60 @@ async def reward_membership(session: AsyncSession, user: User, channel: Channel)
     if not channel.is_active:
         raise CampaignInactiveError("این کمپین دیگر فعال نیست.")
 
-    membership = existing or Membership(user_id=user.id, channel_id=channel.id)
-    membership.rewarded = True
-    membership.reward_amount = channel.reward_per_member
-    session.add(membership)
+    async with _get_balance_lock(user.id):
+        membership = existing or Membership(user_id=user.id, channel_id=channel.id)
+        membership.rewarded = True
+        membership.revoked = False
+        membership.reward_amount = channel.reward_per_member
+        session.add(membership)
 
-    channel.current_members += 1
-    if channel.current_members >= channel.required_members:
-        channel.is_active = False
-    session.add(channel)
+        channel.current_members += 1
+        if channel.current_members >= channel.required_members:
+            channel.is_active = False
+        session.add(channel)
 
-    try:
-        await session.flush()
-    except IntegrityError:
-        await session.rollback()
-        raise AlreadyRewardedError("شما قبلاً برای این کانال پاداش گرفته‌اید.")
+        try:
+            await session.flush()
+        except IntegrityError:
+            await session.rollback()
+            raise AlreadyRewardedError("شما قبلاً برای این کانال پاداش گرفته‌اید.")
 
-    await change_balance(
-        session,
-        user,
-        channel.reward_per_member,
-        TransactionType.EARN_CHANNEL_JOIN,
-        description=f"پاداش عضویت در کانال «{channel.title}» (#{channel.id})",
-    )
+        await change_balance(
+            session,
+            user,
+            channel.reward_per_member,
+            TransactionType.EARN_CHANNEL_JOIN,
+            description=f"پاداش عضویت در کانال «{channel.title}» (#{channel.id})",
+        )
     return membership
+
+
+async def revoke_membership_reward(session: AsyncSession, membership: "Membership", channel: "Channel") -> int:
+    """
+    وقتی کاربری که قبلاً بابت عضویت در یک کانال پاداش گرفته از آن کانال خارج شود،
+    همان مقدار سکه (یا هرچقدر که از موجودی فعلی‌اش باقی مانده) از او کسر می‌شود.
+    مقدار واقعاً کسرشده را برمی‌گرداند.
+    """
+    user = await get_user(session, membership.user_id)
+    if user is None:
+        return 0
+
+    async with _get_balance_lock(user.id):
+        penalty = min(user.coins, membership.reward_amount)
+        membership.revoked = True
+        session.add(membership)
+
+        if penalty > 0:
+            await change_balance(
+                session,
+                user,
+                -penalty,
+                TransactionType.LEAVE_PENALTY,
+                description=f"کسر سکه به‌دلیل خروج از کانال «{channel.title}» (#{channel.id})",
+            )
+        else:
+            await session.commit()
+    return penalty
 
 
 # =====================================================================
@@ -893,7 +961,10 @@ async def cmd_start(message: Message, command: CommandObject, session: AsyncSess
     earn_channel_id = _parse_earn_channel_id(command)
     if earn_channel_id is not None:
         channel = await get_channel(session, earn_channel_id)
-        if channel is not None and channel.is_active:
+        # اگر خود صاحب کانال روی لینک تبلیغاتی کانال خودش بزند، کارت عضویت/پاداش
+        # نشانش داده نمی‌شود (قبلاً همین مسیر باعث می‌شد صاحب کانال بابت عضویت در
+        # کانال خودش سکه بگیرد).
+        if channel is not None and channel.is_active and channel.owner_id != user.id:
             await message.answer(_channel_text(channel), reply_markup=earn_channel_keyboard(channel))
 
 
@@ -1177,33 +1248,30 @@ async def register_receive_required(message: Message, state: FSMContext) -> None
         await message.answer("❌ لطفاً یک عدد صحیح مثبت بفرست (مثلاً 100).")
         return
 
-    await state.update_data(required_members=int(text))
-    await state.set_state(ChannelRegisterStates.waiting_for_reward)
-    await message.answer("🎁 به ازای هر عضویت چند سکه پاداش می‌دی؟ (یک عدد صحیح بفرست، مثلاً 5)")
-
-
-@channel_register_router.message(ChannelRegisterStates.waiting_for_reward)
-async def register_receive_reward(message: Message, state: FSMContext) -> None:
-    text = (message.text or "").strip()
-    if not text.isdigit() or int(text) <= 0:
-        await message.answer("❌ لطفاً یک عدد صحیح مثبت بفرست (مثلاً 5).")
-        return
-
-    reward = int(text)
-    data = await state.get_data()
-    required_members = data["required_members"]
+    required_members = int(text)
+    reward = FIXED_REWARD_PER_MEMBER  # پاداش هر عضویت دیگر توسط صاحب کانال انتخاب نمی‌شود
     total_cost = required_members * reward
 
-    await state.update_data(reward_per_member=reward)
+    data = await state.get_data()
+    await state.update_data(required_members=required_members, reward_per_member=reward)
     await state.set_state(ChannelRegisterStates.waiting_for_confirm)
     await message.answer(
         "📋 <b>خلاصه‌ی کمپین</b>\n\n"
         f"📢 کانال: {data['title']}\n"
         f"👥 عضو موردنیاز: {required_members}\n"
-        f"🎁 پاداش هر عضویت: {reward} سکه\n"
+        f"🎁 پاداش هر عضویت: <b>{reward} سکه</b> (پاداش برای همه‌ی کانال‌ها ثابت است)\n"
         f"💰 هزینه‌ی کل (از موجودی شما کسر می‌شود): <b>{total_cost}</b> سکه\n\n"
         f"برای تایید بنویس «{BTN.CONFIRM}» و برای انصراف دکمه‌ی زیر را بزن."
     )
+
+
+@channel_register_router.message(ChannelRegisterStates.waiting_for_reward)
+async def register_receive_reward(message: Message, state: FSMContext) -> None:
+    # این مرحله دیگر در جریان عادی ثبت کانال استفاده نمی‌شود، چون پاداش هر عضویت
+    # ثابت است (FIXED_REWARD_PER_MEMBER) و دیگر از کاربر پرسیده نمی‌شود. این هندلر
+    # فقط برای سازگاری با ساختار قبلی نگه داشته شده و در عمل هرگز فراخوانی نمی‌شود.
+    await state.set_state(ChannelRegisterStates.waiting_for_confirm)
+    await message.answer(f"لطفاً برای تایید بنویس «{BTN.CONFIRM}» یا با دکمه‌ی زیر انصراف بده.")
 
 
 async def _announce_channel_in_ads_channel(bot: Bot, channel: "Channel") -> None:
@@ -1257,7 +1325,6 @@ async def register_confirm(message: Message, state: FSMContext, session: AsyncSe
             invite_link=data.get("invite_link"),
             title=data["title"],
             required_members=data["required_members"],
-            reward_per_member=data["reward_per_member"],
         )
     except (ChannelServiceError, InsufficientBalanceError) as exc:
         await state.clear()
@@ -1349,6 +1416,10 @@ async def earn_check(
 
     try:
         await reward_membership(session, user, channel)
+    except OwnChannelError:
+        await callback.answer("❌ نمی‌توانید برای عضویت در کانال خودتان سکه بگیرید.", show_alert=True)
+        await _send_next_channel(callback.message, session, user.id, exclude_id=channel.id)
+        return
     except AlreadyRewardedError:
         await callback.answer("✅ شما قبلاً برای این کانال پاداش گرفته‌اید.", show_alert=True)
         return
@@ -1368,6 +1439,44 @@ async def earn_check(
 
 
 # =====================================================================
+# هندلرها: handlers/channel_events.py (تشخیص خروج از کانال و کسر سکه)
+# =====================================================================
+channel_events_router = Router(name="channel_events")
+
+_STILL_MEMBER_STATUSES = {
+    ChatMemberStatus.MEMBER,
+    ChatMemberStatus.ADMINISTRATOR,
+    ChatMemberStatus.CREATOR,
+}
+_LEFT_CHANNEL_STATUSES = {ChatMemberStatus.LEFT, ChatMemberStatus.KICKED}
+
+
+@channel_events_router.chat_member()
+async def handle_channel_member_left(event: ChatMemberUpdated, session: AsyncSession) -> None:
+    """
+    وقتی کاربری که قبلاً بابت عضویت در یکی از کانال‌های ثبت‌شده پاداش گرفته،
+    آن کانال را ترک کند (یا از آن اخراج شود)، پاداشی که گرفته بود از او پس گرفته
+    می‌شود. این هندلر فقط برای کانال‌هایی کار می‌کند که ربات در آن‌ها ادمین است.
+    """
+    old_status = event.old_chat_member.status
+    new_status = event.new_chat_member.status
+    if old_status not in _STILL_MEMBER_STATUSES or new_status not in _LEFT_CHANNEL_STATUSES:
+        return
+
+    result = await session.execute(select(Channel).where(Channel.chat_id == event.chat.id))
+    channel = result.scalar_one_or_none()
+    if channel is None:
+        return
+
+    left_user_id = event.new_chat_member.user.id
+    membership = await get_membership(session, left_user_id, channel.id)
+    if membership is None or not membership.rewarded or membership.revoked:
+        return
+
+    await revoke_membership_reward(session, membership, channel)
+
+
+# =====================================================================
 # هندلرها: handlers/stats.py
 # =====================================================================
 stats_router = Router(name="stats")
@@ -1378,6 +1487,7 @@ TX_LABELS = {
     "channel_escrow": "📢 واریز امانی کانال",
     "channel_refund": "↩️ بازگشت امانی",
     "admin_adjust": "🛠 تنظیم ادمین",
+    "leave_penalty": "⚠️ کسر به‌دلیل خروج از کانال",
 }
 
 
@@ -1450,7 +1560,10 @@ HELP_TEXT = (
     "تا اعضای جدید جذب کنی. ربات باید ادمین کانالت باشد و هزینه‌ی کل کمپین از موجودی‌ات کسر می‌شود.\n\n"
     "📊 <b>آمار من</b>: موجودی سکه و آخرین تراکنش‌هات رو ببین.\n\n"
     "👥 <b>دعوت دوستان</b>: با لینک اختصاصی‌ات دوستاتو دعوت کن و به ازای هر عضو جدید سکه بگیر.\n\n"
-    "⚠️ سیستم فقط عضویت واقعی و تاییدشده توسط تلگرام را می‌پذیرد؛ خروج و عضویت مجدد سکه‌ی اضافه نمی‌دهد."
+    "⚠️ سیستم فقط عضویت واقعی و تاییدشده توسط تلگرام را می‌پذیرد؛ خروج و عضویت مجدد سکه‌ی اضافه نمی‌دهد.\n\n"
+    f"🎁 پاداش هر عضویت برای همه‌ی کانال‌ها ثابت و برابر <b>{FIXED_REWARD_PER_MEMBER} سکه</b> است.\n"
+    "🚫 صاحب کانال نمی‌تواند بابت عضویت در کانال خودش سکه بگیرد.\n"
+    "↩️ اگر بعد از گرفتن پاداش، از کانال خارج شوی، همان مقدار سکه از موجودی‌ات کسر می‌شود."
 )
 
 
@@ -1488,6 +1601,7 @@ def register_all_handlers(dp: Dispatcher) -> None:
     dp.include_router(admin_router)
     dp.include_router(channel_register_router)
     dp.include_router(earn_router)
+    dp.include_router(channel_events_router)
     dp.include_router(stats_router)
     dp.include_router(referral_router)
     dp.include_router(help_router)
@@ -1513,7 +1627,9 @@ async def main() -> None:
     try:
         await bot.delete_webhook(drop_pending_updates=True)
         logger.info("ربات MemberGir در حال اجراست...")
-        await dp.start_polling(bot)
+        # resolve_used_update_types باعث می‌شود آپدیت‌های chat_member (لازم برای
+        # تشخیص خروج کاربر از کانال) هم از تلگرام دریافت شوند.
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         await bot.session.close()
         await close_db()
