@@ -300,6 +300,10 @@ class ChannelRegisterStates(StatesGroup):
     waiting_for_confirm = State()
 
 
+class GrantCoinsStates(StatesGroup):
+    waiting_for_input = State()
+
+
 # =====================================================================
 # فیلترها (filters.py)
 # =====================================================================
@@ -726,7 +730,10 @@ def admin_panel_keyboard() -> InlineKeyboardMarkup:
     builder.button(
         text="💳 تراکنش‌ها", callback_data=AdminMenuCallback(section="transactions").pack()
     )
-    builder.adjust(2, 2)
+    builder.button(
+        text="💰 افزودن سکه به کاربر", callback_data=AdminMenuCallback(section="grant_coins").pack()
+    )
+    builder.adjust(2, 2, 1)
     return builder.as_markup()
 
 
@@ -970,6 +977,58 @@ async def admin_channel_action(
 
     await callback.message.edit_reply_markup(
         reply_markup=admin_channel_row_keyboard(channel.id, channel.is_active)
+    )
+
+
+@admin_router.callback_query(AdminMenuCallback.filter(F.section == "grant_coins"))
+async def admin_grant_coins_start(callback: CallbackQuery, state: FSMContext) -> None:
+    await callback.answer()
+    await state.set_state(GrantCoinsStates.waiting_for_input)
+    await callback.message.answer(
+        "💰 آیدی عددی کاربر و تعداد سکه‌ای که می‌خوای بدی رو با یک فاصله بفرست.\n\n"
+        "مثال (برای دادن ۵۰۰ سکه به کاربر با آیدی 123456789):\n"
+        "<code>123456789 500</code>\n\n"
+        "برای گرفتن سکه (کسر کردن)، عدد منفی بفرست، مثلاً:\n"
+        "<code>123456789 -50</code>\n\n"
+        "اگه می‌خوای به خودت سکه بدی، آیدی عددی خودتو بفرست (همونی که تو ADMIN_IDS گذاشتی)."
+    )
+
+
+@admin_router.message(GrantCoinsStates.waiting_for_input)
+async def admin_grant_coins_finish(message: Message, state: FSMContext, session: AsyncSession) -> None:
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[0].lstrip("-").isdigit() or not parts[1].lstrip("-").isdigit():
+        await message.answer("❌ فرمت اشتباهه. دوباره بفرست: آیدی عددی و مقدار سکه با یک فاصله (مثلاً: 123456789 500)")
+        return
+
+    target_id, amount = int(parts[0]), int(parts[1])
+    if amount == 0:
+        await message.answer("❌ مقدار سکه نمی‌تواند صفر باشد.")
+        return
+
+    user = await get_user(session, target_id)
+    if user is None:
+        await message.answer(
+            "❌ همچین کاربری پیدا نشد. اول باید این آیدی حداقل یک‌بار دستور /start رو به ربات زده باشه."
+        )
+        await state.clear()
+        return
+
+    try:
+        await change_balance(
+            session, user, amount, TransactionType.ADMIN_ADJUST, description="افزودن دستی توسط ادمین"
+        )
+    except InsufficientBalanceError as exc:
+        await message.answer(f"❌ {exc}")
+        await state.clear()
+        return
+
+    await state.clear()
+    sign = "به" if amount > 0 else "از"
+    await message.answer(
+        f"✅ انجام شد. {abs(amount)} سکه {sign} موجودی کاربر <code>{target_id}</code> "
+        f"{'اضافه' if amount > 0 else 'کم'} شد.\n"
+        f"موجودی فعلی: <b>{user.coins}</b> سکه"
     )
 
 
