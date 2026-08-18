@@ -284,6 +284,12 @@ class BTN:
 # پاداش هر عضویت برای همه‌ی کانال‌ها ثابت است و دیگر توسط صاحب کانال قابل تنظیم نیست.
 FIXED_REWARD_PER_MEMBER = 2
 
+# کانال اجباری: هرکس بخواهد از ربات استفاده کند، اول باید عضو این کانال شود.
+# توجه: ربات باید ادمین همین کانال باشد، وگرنه نمی‌تواند عضویت را چک کند و همه
+# را (اشتباهاً) بلاک می‌کند.
+MANDATORY_CHANNEL = "@newspersiann"
+MANDATORY_CHANNEL_LINK = "https://t.me/newspersiann"
+
 
 # =====================================================================
 # CallbackData ها (callbacks.py)
@@ -589,7 +595,7 @@ class OwnChannelError(Exception):
     """صاحب کانال نمی‌تواند برای عضویت در کانال خودش سکه بگیرد."""
 
 
-async def is_user_member_of_channel(bot: Bot, chat_id: int, user_id: int) -> bool:
+async def is_user_member_of_channel(bot: Bot, chat_id: Union[int, str], user_id: int) -> bool:
     try:
         member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
     except Exception as exc:  # noqa: BLE001
@@ -848,6 +854,26 @@ def admin_user_row_keyboard(user_id: int, is_banned: bool) -> InlineKeyboardMark
 
 
 # =====================================================================
+# کیبوردها: keyboards/mandatory_join.py
+# =====================================================================
+MANDATORY_JOIN_CHECK_CALLBACK = "mandatory_join_check"
+
+MANDATORY_JOIN_TEXT = (
+    "🚫 <b>برای استفاده از ربات باید اول عضو کانال زیر بشی:</b>\n\n"
+    f"📢 {MANDATORY_CHANNEL_LINK}\n\n"
+    "بعد از عضویت، روی دکمه‌ی «عضو شدم، بررسی کن» بزن."
+)
+
+
+def mandatory_join_keyboard() -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(text="➕ عضویت در کانال", url=MANDATORY_CHANNEL_LINK)
+    builder.button(text="✅ عضو شدم، بررسی کن", callback_data=MANDATORY_JOIN_CHECK_CALLBACK)
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+# =====================================================================
 # میان‌افزارها: middlewares/db.py
 # =====================================================================
 class DbSessionMiddleware(BaseMiddleware):
@@ -888,6 +914,43 @@ class BanCheckMiddleware(BaseMiddleware):
                 return None
 
         return await handler(event, data)
+
+
+# =====================================================================
+# میان‌افزارها: middlewares/mandatory_join.py
+# =====================================================================
+class MandatoryJoinMiddleware(BaseMiddleware):
+    """
+    قبل از اجرای هر هندلر دیگری (به‌جز خود دکمه‌ی «بررسی عضویت»)، چک می‌کند که
+    کاربر عضو MANDATORY_CHANNEL هست یا نه. اگر نبود، به‌جای هندلر اصلی، پیام
+    عضویت اجباری نشانش می‌دهد و اجازه‌ی ادامه نمی‌دهد.
+    ادمین‌ها (ADMIN_IDS) از این چک معاف هستند تا هیچ‌وقت خودشان از پنل ادمین قفل نشوند.
+    """
+
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, Dict[str, Any]], Awaitable[Any]],
+        event: Union[Message, CallbackQuery],
+        data: Dict[str, Any],
+    ) -> Any:
+        tg_user = event.from_user
+        if tg_user is None or tg_user.id in config.admin_ids:
+            return await handler(event, data)
+
+        # به خود دکمه‌ی «عضو شدم، بررسی کن» اجازه بده تا هندلرش دوباره وضعیت را چک کند
+        if isinstance(event, CallbackQuery) and event.data == MANDATORY_JOIN_CHECK_CALLBACK:
+            return await handler(event, data)
+
+        bot: Bot = data["bot"]
+        is_member = await is_user_member_of_channel(bot, MANDATORY_CHANNEL, tg_user.id)
+        if is_member:
+            return await handler(event, data)
+
+        if isinstance(event, CallbackQuery):
+            await event.answer("لطفاً اول عضو کانال شوید.", show_alert=True)
+        else:
+            await event.answer(MANDATORY_JOIN_TEXT, reply_markup=mandatory_join_keyboard())
+        return None
 
 
 # =====================================================================
@@ -966,6 +1029,29 @@ async def cmd_start(message: Message, command: CommandObject, session: AsyncSess
         # کانال خودش سکه بگیرد).
         if channel is not None and channel.is_active and channel.owner_id != user.id:
             await message.answer(_channel_text(channel), reply_markup=earn_channel_keyboard(channel))
+
+
+@start_router.callback_query(F.data == MANDATORY_JOIN_CHECK_CALLBACK)
+async def mandatory_join_check(callback: CallbackQuery, session: AsyncSession) -> None:
+    is_member = await is_user_member_of_channel(
+        callback.bot, MANDATORY_CHANNEL, callback.from_user.id
+    )
+    if not is_member:
+        await callback.answer("❌ هنوز عضو کانال نشدی. اول عضو شو، بعد دوباره امتحان کن.", show_alert=True)
+        return
+
+    await callback.answer("✅ عضویت تایید شد!", show_alert=True)
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:  # noqa: BLE001
+        pass
+
+    user, _ = await get_or_create_user(session, callback.from_user)
+    is_admin = user.id in config.admin_ids
+    await callback.message.answer(
+        WELCOME_TEXT.format(name=callback.from_user.full_name),
+        reply_markup=main_menu_keyboard(is_admin=is_admin),
+    )
 
 
 # =====================================================================
@@ -1563,7 +1649,8 @@ HELP_TEXT = (
     "⚠️ سیستم فقط عضویت واقعی و تاییدشده توسط تلگرام را می‌پذیرد؛ خروج و عضویت مجدد سکه‌ی اضافه نمی‌دهد.\n\n"
     f"🎁 پاداش هر عضویت برای همه‌ی کانال‌ها ثابت و برابر <b>{FIXED_REWARD_PER_MEMBER} سکه</b> است.\n"
     "🚫 صاحب کانال نمی‌تواند بابت عضویت در کانال خودش سکه بگیرد.\n"
-    "↩️ اگر بعد از گرفتن پاداش، از کانال خارج شوی، همان مقدار سکه از موجودی‌ات کسر می‌شود."
+    "↩️ اگر بعد از گرفتن پاداش، از کانال خارج شوی، همان مقدار سکه از موجودی‌ات کسر می‌شود.\n"
+    f"📌 عضویت در کانال {MANDATORY_CHANNEL_LINK} برای استفاده از ربات اجباری است."
 )
 
 
@@ -1620,7 +1707,9 @@ async def main() -> None:
 
     dp.update.middleware(DbSessionMiddleware())
     dp.message.middleware(BanCheckMiddleware())
+    dp.message.middleware(MandatoryJoinMiddleware())
     dp.callback_query.middleware(BanCheckMiddleware())
+    dp.callback_query.middleware(MandatoryJoinMiddleware())
 
     register_all_handlers(dp)
 
